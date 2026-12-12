@@ -8,7 +8,6 @@ import csv
 import os
 import re
 import sqlite3
-from functools import lru_cache
 from pathlib import Path
 
 DATASET_DIR = Path(os.environ.get("DATASET_DIR", Path(__file__).resolve().parents[2] / "dataset"))

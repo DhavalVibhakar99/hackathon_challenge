@@ -136,3 +136,48 @@ def _safe(p, d):
         return describe_media(p, d)
     except Exception as e:  # keep going; planner sees the failure
         return {"media_path": p, "error": str(e)}
+
+
+# --------------------------------------------------------------------------- planner tool helpers
+def window_frames(path: Path, start_s: float, end_s: float, max_frames: int = 6) -> list[tuple[float, Path]]:
+    """Up to ``max_frames`` evenly spaced frames from [start_s, end_s] of a video (seconds
+    from the start of the original file), extracted at 768px for legibility of on-screen text."""
+    dur = ffprobe_duration(path)
+    start_s = max(0.0, min(start_s, dur))
+    end_s = max(start_s, min(end_s, dur - 0.05))
+    n = max(1, min(max_frames, 12))
+    times = [start_s] if n == 1 or end_s - start_s < 0.05 else \
+        [start_s + i * (end_s - start_s) / (n - 1) for i in range(n)]
+    out_dir = FRAME_DIR / path.stem / "window"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for t in times:
+        fp = out_dir / f"t{int(t * 1000):06d}.jpg"
+        if not fp.exists():
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", str(path), "-frames:v", "1",
+                            "-vf", "scale=768:-2", "-q:v", "4", str(fp)], check=True)
+        if fp.exists():
+            frames.append((t, fp))
+    return frames
+
+
+def cropped_still(path: Path, top_pct: float = 0.0, bottom_pct: float = 100.0) -> Path:
+    """The still image limited to the band between top_pct and bottom_pct of its height
+    (e.g. 0-76 = what survives a crop to the top 76%), downscaled to <=1024px wide."""
+    top_pct, bottom_pct = max(0.0, top_pct), min(100.0, bottom_pct)
+    out = FRAME_DIR / f"{path.stem}_crop_{int(top_pct)}_{int(bottom_pct)}.jpg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not out.exists():
+        h = (bottom_pct - top_pct) / 100.0
+        y = top_pct / 100.0
+        vf = f"crop=iw:ih*{h:.4f}:0:ih*{y:.4f},scale='min(1024,iw)':-2"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-vf", vf, "-q:v", "4", str(out)], check=True)
+    return out
+
+
+def image_block(p: Path) -> dict:
+    return _image_block(p)
+
+
+def mmss(t: float) -> str:
+    return _mmss(t)

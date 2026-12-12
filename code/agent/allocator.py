@@ -62,8 +62,17 @@ def qualify(pm: PairMetrics, scope: dict, min_outcomes: int | None, excluded: se
 
 
 def allocate(ds: Dataset, req: dict, pairs: list[PairMetrics], min_outcomes: int | None = None,
-             excluded: set | None = None, one_ad_per_scope: bool = False, budget: float | None = None) -> AllocationResult:
+             excluded: set | None = None, one_ad_per_scope: bool = False, budget: float | None = None,
+             cap_overrides: dict | None = None, shared_caps: list | None = None,
+             round_down_to: dict | None = None, rank_key=None) -> AllocationResult:
+    """cap_overrides: {(scope_id, ad_id): usd} lowers a pair's cap (never raises it).
+    shared_caps: [{"members": [(scope_id, ad_id), ...], "max_usd": x}] caps the sum over members.
+    round_down_to: {(scope_id, ad_id): block_usd} books whole blocks only (amount rounded down).
+    rank_key: optional sort key over PairMetrics replacing the default efficiency ranking."""
     excluded = excluded or set()
+    cap_overrides = cap_overrides or {}
+    round_down_to = round_down_to or {}
+    groups = [{"members": set(map(tuple, g["members"])), "room": float(g["max_usd"])} for g in (shared_caps or [])]
     budget = float(req["budget_usd"]) if budget is None else budget
     scopes = {s["scope_id"]: s for s in ds.case_scopes(req["case_id"])}
     room = {sid: float(s["max_spend_usd"] or 0) if s["eligible"] else 0.0 for sid, s in scopes.items()}
@@ -75,7 +84,7 @@ def allocate(ds: Dataset, req: dict, pairs: list[PairMetrics], min_outcomes: int
         else:
             cands.append(pm)
     # Rank: best efficiency first; ties -> more outcomes, then lower secondary rate.
-    cands.sort(key=lambda p: (-p.efficiency, -(p.outcomes or 0), p.sec_value_pct or 0, p.ad_id))
+    cands.sort(key=rank_key or (lambda p: (-p.efficiency, -(p.outcomes or 0), p.sec_value_pct or 0, p.ad_id)))
     allocations, remaining, funded_scopes = [], budget, set()
     for pm in cands:
         if remaining <= 0:
@@ -89,12 +98,25 @@ def allocate(ds: Dataset, req: dict, pairs: list[PairMetrics], min_outcomes: int
             limit_refs[(pm.scope_id, pm.ad_id)] = lim["limit_id"]
             if lim["max_spend_usd"] is not None and lim["max_spend_usd"] < cap:
                 cap, reason = float(lim["max_spend_usd"]), "ad limit"
+        key = (pm.scope_id, pm.ad_id)
+        if key in cap_overrides and float(cap_overrides[key]) < cap:
+            cap, reason = float(cap_overrides[key]), "request cap"
+        for g in groups:
+            if key in g["members"] and g["room"] < cap:
+                cap, reason = g["room"], "shared cap"
         amt = min(cap, remaining)
         if amt < cap:
             reason = "budget"
+        if key in round_down_to and float(round_down_to[key]) > 0:
+            block = float(round_down_to[key])
+            amt = block * int((amt + 1e-9) // block)
+            reason += ", whole blocks"
         if amt <= 0:
             continue
         amt = round(amt, 2)
+        for g in groups:
+            if key in g["members"]:
+                g["room"] -= amt
         allocations.append(Allocation(pm.ad_id, pm.scope_id, amt, reason))
         room[pm.scope_id] -= amt
         remaining -= amt

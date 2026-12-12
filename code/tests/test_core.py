@@ -5,7 +5,6 @@ writer round-trip, per-case model selection, batch submission/collection with a 
 """
 from __future__ import annotations
 
-import copy
 import csv
 import json
 import os
@@ -51,79 +50,119 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(got, exp, cid)
 
 
+def _find_fixtures():
+    """Pick test cases by property from the data, so no dataset ID is written in the tests."""
+    from agent.allocator import active_ad_limit
+    fx = {}
+    for cid, r in REQS.items():
+        scopes = {s["scope_id"]: s for s in DS.case_scopes(cid)}
+        for p in pair_metrics(DS, r):
+            eligible = scopes[p.scope_id]["eligible"]
+            lim = active_ad_limit(DS, p.scope_id, p.ad_id, r["as_of"])
+            cap = min(float(scopes[p.scope_id]["max_spend_usd"] or 0), float(r["budget_usd"]))
+            if eligible and lim and lim["max_spend_usd"] and lim["max_spend_usd"] + 5 <= cap and "ad_cap" not in fx:
+                fx["ad_cap"] = (cid, p.scope_id, p.ad_id, float(lim["max_spend_usd"]))
+            if eligible and p.sec_status == "confirmed" and p.meets_limit is False and "sec_fail" not in fx:
+                fx["sec_fail"] = (cid, p.scope_id, p.ad_id)
+        g = gold_plan(cid)
+        if "fits_budget" not in fx and any("fits_budget" in c for c in g["comparisons_json"]):
+            fx["fits_budget"] = cid
+        if "meets" not in fx and any(m["secondary"]["status"] == "confirmed" for m in g["decision_metrics_json"]):
+            fx["meets"] = cid
+        if "funded" not in fx and g["allocations_json"]:
+            fx["funded"] = cid
+    return fx
+
+
+FX = _find_fixtures()
+FAKE_REPORT_ID = "outcome-report_" + "9" * 7   # an ID shape that does not exist in the dataset
+
+
 class ValidatorTests(unittest.TestCase):
+    def test_fixtures_found(self):
+        for k in ("ad_cap", "sec_fail", "fits_budget", "meets", "funded"):
+            self.assertIn(k, FX)
+
     def test_worked_plans_have_no_errors(self):
         for cid in GOLD:
             self.assertEqual(errors(REQS[cid], gold_plan(cid)), [], cid)
 
     def test_catches_over_budget(self):
-        p = gold_plan("case_01")
-        p["allocations_json"][0]["allocation_usd"] += 500
-        self.assertTrue(any(i.check in ("budget", "scope_cap", "ad_cap") for i in errors(REQS["case_01"], p)))
+        cid = FX["funded"]
+        p = gold_plan(cid)
+        p["allocations_json"][0]["allocation_usd"] += float(REQS[cid]["budget_usd"]) + 1
+        self.assertTrue(any(i.check in ("budget", "scope_cap", "ad_cap") for i in errors(REQS[cid], p)))
 
     def test_catches_unreconciled_unallocated(self):
-        p = gold_plan("case_01")
-        p["unallocated_budget_usd"] = "99"
-        self.assertTrue(any(i.check == "budget" for i in errors(REQS["case_01"], p)))
+        cid = FX["funded"]
+        p = gold_plan(cid)
+        p["unallocated_budget_usd"] = str(float(p["unallocated_budget_usd"]) + 7)
+        self.assertTrue(any(i.check == "budget" for i in errors(REQS[cid], p)))
+
+    def _single(self, cid, sid, ad, amt):
+        p = gold_plan(cid)
+        p["allocations_json"] = [{"ad_variant_id": ad, "scope": {"scope_id": sid}, "allocation_usd": amt}]
+        p["unallocated_budget_usd"] = str(float(REQS[cid]["budget_usd"]) - amt)
+        return p
 
     def test_catches_ad_cap(self):
-        p = gold_plan("case_01")   # ad-limit_01 caps ad_12 in scope_110 at $55
-        p["allocations_json"] = [{"ad_variant_id": "ad_12", "scope": {"scope_id": "scope_110"}, "allocation_usd": 60}]
-        p["unallocated_budget_usd"] = "120"
-        self.assertTrue(any(i.check == "ad_cap" for i in errors(REQS["case_01"], p)))
+        cid, sid, ad, cap = FX["ad_cap"]
+        self.assertTrue(any(i.check == "ad_cap" for i in errors(REQS[cid], self._single(cid, sid, ad, cap + 5))))
 
     def test_catches_secondary_limit_failure(self):
-        p = gold_plan("case_01")   # ad_13 in Boston fails the 10% uninstall limit
-        p["allocations_json"] = [{"ad_variant_id": "ad_13", "scope": {"scope_id": "scope_110"}, "allocation_usd": 50}]
-        p["unallocated_budget_usd"] = "130"
-        self.assertTrue(any(i.check == "secondary_limit" for i in errors(REQS["case_01"], p)))
+        cid, sid, ad = FX["sec_fail"]
+        self.assertTrue(any(i.check == "secondary_limit" for i in errors(REQS[cid], self._single(cid, sid, ad, 1))))
 
     def test_catches_foreign_scope_and_peer_ad(self):
-        p = gold_plan("case_01")
-        other = next(s for s in DS.scopes.values() if s["case_id"] not in (None, "case_01"))
+        cid = FX["funded"]
+        other = next(s for s in DS.scopes.values() if s["case_id"] not in (None, cid))
         peer_ad = next(a for a in DS.ads.values() if a["ad_source"] != "campaign")
-        p["allocations_json"] = [{"ad_variant_id": peer_ad["ad_id"], "scope": {"scope_id": other["scope_id"]}, "allocation_usd": 10}]
-        p["unallocated_budget_usd"] = "170"
-        checks = {i.check for i in errors(REQS["case_01"], p)}
+        checks = {i.check for i in errors(REQS[cid], self._single(cid, other["scope_id"], peer_ad["ad_id"], 1))}
         self.assertIn("eligibility", checks)
         self.assertIn("allocation", checks)
 
     def test_catches_as_of_leak_and_made_up_ids(self):
-        r = REQS["case_01"]
+        cid = FX["funded"]
+        r = REQS[cid]
         future = next(o for o in DS.outcomes if o["reported_on"] > r["as_of"])
-        p = gold_plan("case_01")
+        p = gold_plan(cid)
         p["evidence_refs_json"] += [{"source_id": future["report_id"], "detail": "x"},
-                                    {"source_id": "outcome-report_99999", "detail": "y"}]
+                                    {"source_id": FAKE_REPORT_ID, "detail": "y"}]
         checks = {i.check for i in errors(r, p)}
         self.assertIn("as_of_leak", checks)
         self.assertIn("evidence_ref", checks)
 
     def test_catches_wrong_meets_limit_and_fits_budget(self):
-        p = gold_plan("case_01")
-        p["decision_metrics_json"][0]["secondary"]["meets_limit"] = True   # 12% vs <= 10
-        self.assertTrue(any(i.check == "metric" for i in errors(REQS["case_01"], p)))
-        p = gold_plan("case_636")
+        cid = FX["meets"]
+        p = gold_plan(cid)
+        m = next(m for m in p["decision_metrics_json"] if m["secondary"]["status"] == "confirmed")
+        m["secondary"]["meets_limit"] = not m["secondary"]["meets_limit"]
+        self.assertTrue(any(i.check == "metric" for i in errors(REQS[cid], p)))
+        cid = FX["fits_budget"]
+        p = gold_plan(cid)
         c = next(c for c in p["comparisons_json"] if "fits_budget" in c)
         c["fits_budget"] = not c["fits_budget"]
-        self.assertTrue(any(i.check == "test_cost" for i in errors(REQS["case_636"], p)))
+        self.assertTrue(any(i.check == "test_cost" for i in errors(REQS[cid], p)))
 
     def test_repair_reconciles(self):
-        p = gold_plan("case_01")
+        cid = FX["funded"]
+        p = gold_plan(cid)
         p["unallocated_budget_usd"] = "0"
-        p = repair(DS, REQS["case_01"], p)
-        self.assertEqual(errors(REQS["case_01"], p), [])
+        p = repair(DS, REQS[cid], p)
+        self.assertEqual(errors(REQS[cid], p), [])
 
 
 class WriterTests(unittest.TestCase):
     def test_round_trip(self):
         plans = {cid: repair(DS, REQS[cid], baseline_plan(DS, REQS[cid])) for cid in list(REQS)[:5]}
         reqs = [REQS[c] for c in plans]
+        first = reqs[0]["case_id"]
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "output.csv"
             self.assertEqual(write_output(plans, out, reqs), [])
             self.assertEqual(check_file(out, reqs), [])
             back = read_output(out)
-            self.assertEqual(back["case_01"]["allocations_json"], plans["case_01"]["allocations"])
+            self.assertEqual(back[first]["allocations_json"], plans[first]["allocations"])
             self.assertNotIn(b"\r\n", out.read_bytes())
 
 
@@ -136,10 +175,11 @@ class LlmConfigTests(unittest.TestCase):
         os.environ.update(self.env)
 
     def test_model_per_case(self):
-        os.environ["PLANNER_MODEL_BY_CASE"] = json.dumps({"case_01": "claude-opus-5-5"})
-        self.assertEqual(llm.planner_model("case_01"), "claude-opus-5-5")
-        self.assertEqual(llm.planner_model("case_02"), llm.PLANNER_MODEL)
-        self.assertEqual(llm.planner_model("case_01", override="claude-haiku-5-5"), "claude-haiku-5-5")
+        a, b = list(REQS)[:2]
+        os.environ["PLANNER_MODEL_BY_CASE"] = json.dumps({a: "claude-opus-5-5"})
+        self.assertEqual(llm.planner_model(a), "claude-opus-5-5")
+        self.assertEqual(llm.planner_model(b), llm.PLANNER_MODEL)
+        self.assertEqual(llm.planner_model(a, override="claude-haiku-5-5"), "claude-haiku-5-5")
 
     def test_params_have_no_sampling_fields(self):
         p = llm.build_params([{"role": "user", "content": "hi"}], model="claude-haiku-5-5", effort="low")
@@ -180,15 +220,15 @@ class LlmConfigTests(unittest.TestCase):
             llm._client, llm.LLM_BACKEND = fake, "api"
             try:
                 items = [llm.BatchItem(c, llm.build_params([{"role": "user", "content": c}], model="claude-haiku-5-5"),
-                                       tag="t", case_id=c) for c in ("case_01", "case_02", "bad")]
+                                       tag="t", case_id=c) for c in ("req-a", "req-b", "bad")]
                 res = llm.batch_call(items, poll_seconds=0)
-                self.assertEqual(llm.text_of(res["case_01"]), "answer case_01")
+                self.assertEqual(llm.text_of(res["req-a"]), "answer req-a")
                 self.assertEqual(res["bad"]["error"], "errored")
                 self.assertEqual(len(calls["requests"]), 3)
                 # second call: the two successes come from cache, only the failure is resent
                 res2 = llm.batch_call(items, poll_seconds=0)
                 self.assertEqual(len(calls["requests"]), 1)
-                self.assertEqual(llm.text_of(res2["case_02"]), "answer case_02")
+                self.assertEqual(llm.text_of(res2["req-b"]), "answer req-b")
                 usage = [json.loads(x) for x in llm.USAGE_LOG.read_text().splitlines()]
                 live = [u for u in usage if not u["cached"]]
                 self.assertTrue(all(u["batch"] for u in live))

@@ -35,12 +35,14 @@ from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE_DIR))
+sys.path.insert(0, str(CODE_DIR.parent))
 
 from agent.context import allowed_source_ids, known_source_ids, referenced_ids  # noqa: E402
 from agent.data import Dataset  # noqa: E402
 from agent.metrics import pair_metrics  # noqa: E402
 from agent.validator import Issue, col, validate  # noqa: E402
 from agent.writer import check_file, read_output  # noqa: E402
+from evaluation.agreement import FIELDS, agreement, mean_scores  # noqa: E402
 
 PRICE_RE = re.compile(r"(per arm|each arm|setup fee|one-time fee|test slot|per test|\$\s?\d+[^.]*\barm)", re.I)
 DATE_RE = re.compile(r"(review|read(?:out)?|result|decision)[^.]{0,60}\b(20\d\d-\d\d-\d\d|by [A-Z][a-z]+ \d{1,2})", re.I)
@@ -101,27 +103,19 @@ def reasoning_checks(ds, req, plan, pairs) -> list[Issue]:
 
 
 def gold_score(plan, gold) -> dict:
+    """Per-field agreement with the worked sample plan (see agreement.py)."""
     def key(a):
         return (a.get("ad_variant_id"), _scope_id(a), round(float(a.get("allocation_usd") or 0), 2))
-    mine = sorted(key(a) for a in col(plan, "allocations") or [])
-    ref = sorted(key(a) for a in json.loads(gold["allocations_json"]))
-    mine_pairs = {(a, s) for a, s, _ in mine}
-    ref_pairs = {(a, s) for a, s, _ in ref}
-    tp = len(mine_pairs & ref_pairs)
-    gold_cites = {e["source_id"] for e in json.loads(gold["evidence_refs_json"])}
-    my_cites = {e.get("source_id") for e in col(plan, "evidence_refs") or [] if isinstance(e, dict)}
-    return {"exact_allocations": mine == ref,
-            "pair_precision": round(tp / len(mine_pairs), 3) if mine_pairs else (1.0 if not ref_pairs else 0.0),
-            "pair_recall": round(tp / len(ref_pairs), 3) if ref_pairs else 1.0,
-            "unallocated_match": abs(float(col(plan, "unallocated_budget_usd") or 0) - float(gold["unallocated_budget_usd"])) < 0.01,
-            "evidence_recall": round(len(gold_cites & my_cites) / len(gold_cites), 3) if gold_cites else 1.0,
-            "gold_allocations": ref, "allocations": mine}
+    sc = agreement(plan, gold)
+    sc["allocations"] = sorted(key(a) for a in col(plan, "allocations") or [] if isinstance(a, dict))
+    sc["gold_allocations"] = sorted(key(a) for a in json.loads(gold["allocations_json"]))
+    return sc
 
 
-def verdict(issues: list[Issue], score: dict | None) -> str:
-    if any(i.severity == "error" for i in issues):
+def verdict(issues: list[Issue], score: dict | None, judge_verdict: str | None = None) -> str:
+    if any(i.severity == "error" for i in issues) or judge_verdict == "major":
         return "FAIL"
-    if score is not None and not score["exact_allocations"]:
+    if score is not None and not score["allocations_exact"]:
         return "WARN"
     if any(i.severity == "warn" for i in issues):
         return "WARN"
@@ -151,8 +145,10 @@ def evaluate(requests_path, output_path, gold_path=None, judge_path=None) -> lis
         for j in judge.get(cid, {}).get("issues", []):
             issues.append(Issue(j.get("severity", "warn"), "judge:" + j.get("check", "reasoning"), j.get("message", "")))
         score = gold_score(plan, gold[cid]) if cid in gold else None
-        results.append({"case_id": cid, "verdict": verdict(issues, score), "issues": [str(i) for i in issues],
+        jv = judge.get(cid, {}).get("verdict")
+        results.append({"case_id": cid, "verdict": verdict(issues, score, jv), "issues": [str(i) for i in issues],
                         "checks": dict(Counter(f"{i.severity}:{i.check}" for i in issues)), "gold": score,
+                        "judge_verdict": jv, "judge_scores": judge.get(cid, {}).get("scores"),
                         "judge_summary": judge.get(cid, {}).get("summary")})
     return results
 
@@ -170,13 +166,15 @@ def write_report(results: list[dict], out_dir: Path, run_label: str, file_proble
     if file_problems:
         lines += ["## Output file problems", ""] + [f"- {p}" for p in file_problems] + [""]
     if gold:
-        n = len(gold)
-        lines += ["## Against the worked sample plans", "",
-                  f"- Exact allocation match: {sum(g['exact_allocations'] for g in gold)}/{n}",
-                  f"- Unallocated budget match: {sum(g['unallocated_match'] for g in gold)}/{n}",
-                  f"- Mean funded-pair precision {sum(g['pair_precision'] for g in gold) / n:.3f}, "
-                  f"recall {sum(g['pair_recall'] for g in gold) / n:.3f}",
-                  f"- Mean evidence-ref recall vs worked plan {sum(g['evidence_recall'] for g in gold) / n:.3f}", ""]
+        means = mean_scores(gold)
+        lines += ["## Agreement with the worked sample plans", "",
+                  "Mean per-field agreement with dataset/sample_output.csv (n = cases where the field applies).", "",
+                  "| Field | Agreement | n |", "|---|---|---|"]
+        lines += [f"| {f} | {means[f][0]} | {means[f][1]} |" for f in FIELDS]
+        lines.append("")
+    jv = Counter(r.get("judge_verdict") for r in results if r.get("judge_verdict"))
+    if jv:
+        lines += ["## LLM judge", "", f"Judge verdicts: pass {jv['pass']}, minor {jv['minor']}, major {jv['major']}.", ""]
     lines += ["## Check counts", "", "| Check | Count |", "|---|---|"]
     lines += [f"| {k} | {c} |" for k, c in sorted(checks.items())] or ["| none | 0 |"]
     lines += ["", "## Verdict per case", "",
@@ -187,12 +185,13 @@ def write_report(results: list[dict], out_dir: Path, run_label: str, file_proble
         lines.append(f"### {r['case_id']}: {r['verdict']}")
         if r.get("gold"):
             g = r["gold"]
-            lines.append(f"- Sample check: exact={g['exact_allocations']}, precision={g['pair_precision']}, "
-                         f"recall={g['pair_recall']}, evidence recall={g['evidence_recall']}")
-            if not g["exact_allocations"]:
+            lines.append(f"- Sample agreement: allocations exact={bool(g['allocations_exact'])}, "
+                         f"funded-pair F1={g['funded_pairs_f1']}, metric values={g['metric_values']}, "
+                         f"evidence recall={g['evidence_recall']}")
+            if not g["allocations_exact"]:
                 lines.append(f"  - plan {g['allocations']} vs worked {g['gold_allocations']}")
         if r.get("judge_summary"):
-            lines.append(f"- Judge: {r['judge_summary']}")
+            lines.append(f"- Judge ({r.get('judge_verdict')}, scores {r.get('judge_scores')}): {r['judge_summary']}")
         for i in r["issues"][:12]:
             lines.append(f"- {i}")
         if len(r["issues"]) > 12:
@@ -208,12 +207,18 @@ def main(argv=None):
     ap.add_argument("--requests", default="dataset/marketing_requests.csv")
     ap.add_argument("--output", default="output.csv")
     ap.add_argument("--gold", default=None, help="worked plans to score against (sample_output.csv)")
-    ap.add_argument("--judge", default=None, help="judge findings JSON from judge.py")
+    ap.add_argument("--judge", default=None, help="judge findings JSON from judge.py (read, or written with --run-judge)")
+    ap.add_argument("--run-judge", action="store_true", help="run the LLM judge first (needs the API key)")
+    ap.add_argument("--judge-batch", action="store_true", help="send judge requests as one Message Batch")
     ap.add_argument("--out-dir", default=str(CODE_DIR / "evaluation"))
     ap.add_argument("--label", default=None)
     a = ap.parse_args(argv)
     reqs = list(csv.DictReader(open(a.requests, encoding="utf-8", newline="")))
     problems = check_file(a.output, reqs)
+    if a.run_judge:
+        from evaluation.judge import run_judge
+        a.judge = a.judge or str(Path(a.out_dir) / "judge.json")
+        run_judge(a.requests, a.output, a.judge, use_batch=a.judge_batch)
     results = evaluate(a.requests, a.output, a.gold, a.judge)
     write_report(results, Path(a.out_dir), a.label or str(a.output), problems)
     v = Counter(r["verdict"] for r in results)
