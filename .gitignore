@@ -1,0 +1,6 @@
+log.txt
+code/cache/
+code/runs/
+*.zip
+.env
+__pycache__/
